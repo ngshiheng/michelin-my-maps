@@ -129,15 +129,15 @@ func TestMemJarPropagatesRotatedCookies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	cl.collector.WithTransport(srv.Client().Transport)
+	cl.Collector.WithTransport(srv.Client().Transport)
 
 	// Capture the JSESSIONID sent on each outgoing request.
 	// Safe without a mutex: colly.Async(false) means each Visit() completes
 	// the full request→response→jar-update cycle before OnRequest fires again.
 	var sent []string
-	cl.collector.OnRequest(func(r *colly.Request) {
+	cl.Collector.OnRequest(func(r *colly.Request) {
 		val := ""
-		for _, c := range cl.collector.Cookies(srv.URL) {
+		for _, c := range cl.Collector.Cookies(srv.URL) {
 			if c.Name == "JSESSIONID" {
 				val = c.Value
 				break
@@ -147,7 +147,7 @@ func TestMemJarPropagatesRotatedCookies(t *testing.T) {
 	})
 
 	for i := range 3 {
-		if err := cl.collector.Visit(srv.URL + "/" + string(rune('a'+i))); err != nil {
+		if err := cl.Collector.Visit(srv.URL + "/" + string(rune('a'+i))); err != nil {
 			t.Fatalf("Visit: %v", err)
 		}
 	}
@@ -186,7 +186,7 @@ func TestClearCookiesPreservesQueueAndVisited(t *testing.T) {
 		t.Fatalf("store.Close: %v", err)
 	}
 
-	cl := &Colly{config: &Config{StoragePath: storagePath}}
+	cl := &Colly{Config: &Config{StoragePath: storagePath}}
 	if err := cl.ClearCookies("guide.michelin.com"); err != nil {
 		t.Fatalf("ClearCookies: %v", err)
 	}
