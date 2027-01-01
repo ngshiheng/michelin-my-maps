@@ -23,7 +23,7 @@ import (
 
 const (
 	xPathRestaurantCard         = "//div[contains(@class, 'card__menu selection-card')]"
-	xPathRestaurantCardLink     = "//a[@class='link']"
+	xPathRestaurantCardLink     = ".//a[contains(@href, '/restaurant/')]"
 	xPathRestaurantCardLocation = "//div[@class='card__menu-footer--score pl-text']"
 	xPathPaginationArrow        = "//li[@class='arrow']/a[@class='btn btn-outline-secondary btn-sm']"
 	xPathDetailRoot             = "html"
@@ -240,7 +240,11 @@ func (s *Scraper) setupHandlers(ctx context.Context, collector *colly.Collector)
 			return
 		}
 
-		url := e.Request.AbsoluteURL(e.ChildAttr(xPathRestaurantCardLink, "href"))
+		href := e.ChildAttr(xPathRestaurantCardLink, "href")
+		if href == "" {
+			return
+		}
+		url := e.Request.AbsoluteURL(href)
 		location := e.ChildText(xPathRestaurantCardLocation)
 
 		// Preserve location context for phase 2 processing.
