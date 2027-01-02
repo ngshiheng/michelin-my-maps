@@ -19,13 +19,12 @@ s5cmd_minio() {
 
 # Download DB from the S3-compatible MinIO endpoint
 mkdir -p /app
-if s5cmd_minio head "s3://$MINIO_BUCKET/michelin.db" >/dev/null 2>&1; then
-    s5cmd_minio cp "s3://$MINIO_BUCKET/michelin.db" "$DB_FILE"
-    echo "Downloaded michelin.db from Minio."
-else
-    echo "No michelin.db found in Minio bucket. Exiting."
+DB_OBJECT="s3://$MINIO_BUCKET/michelin.db"
+if ! s5cmd_minio cp "$DB_OBJECT" "$DB_FILE"; then
+    echo "Error: could not download $DB_OBJECT from MinIO. See the s5cmd error above." >&2
     exit 1
 fi
+echo "Downloaded michelin.db from Minio."
 
 # Start Datasette
 exec datasette -i "$DB_FILE" --metadata /docker/datasette/metadata.json --host 0.0.0.0 --port 8001 --setting allow_download off --setting allow_csv_stream off --setting max_csv_mb 0 --setting default_allow_sql off
