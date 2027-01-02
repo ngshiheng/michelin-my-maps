@@ -279,7 +279,7 @@ func (s *Scraper) createErrorHandler(ctx context.Context) func(*colly.Response, 
 				return
 			}
 
-			if err := s.client.ClearCache(r.Request); err != nil {
+			if err := s.client.ClearCache(r.Request.URL.String()); err != nil {
 				slog.Error("failed to clear cache", append(utils.FieldsToArgs(fields), "error", err, "request_headers", utils.FlattenHeaders(r.Request.Headers))...)
 			}
 

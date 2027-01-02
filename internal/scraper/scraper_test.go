@@ -3,10 +3,15 @@ package scraper
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ngshiheng/michelin-my-maps/v4/internal/client"
@@ -68,4 +73,101 @@ func TestListingEnqueuesRestaurantDetailLink(t *testing.T) {
 	if got := request.Ctx["location"]; got != "Reims, France" {
 		t.Errorf("queued location = %q, want Reims, France", got)
 	}
+}
+
+func TestRunAllResumesAfterSessionExpiry(t *testing.T) {
+	ctx := context.Background()
+	if path := os.Getenv("MICHELIN_TEST_RETRY_STORAGE"); path != "" {
+		s := newRetryTestScraper(t, path)
+		if err := s.RunAll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		t.Fatal("expected the first scrape to exit with an expired session")
+	}
+
+	for _, phase := range []string{"detail", "listing"} {
+		t.Run(phase, func(t *testing.T) {
+			const retryPath = "/retry"
+			const completedPath = "/completed"
+			const pendingPath = "/pending"
+			var expired atomic.Bool
+			expired.Store(true)
+			requests := make(chan string, 10)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests <- r.URL.Path
+				w.Header().Set("Content-Type", "text/html")
+				if r.URL.Path == retryPath && expired.Load() {
+					w.WriteHeader(http.StatusAccepted)
+				}
+				io.WriteString(w, "<html></html>")
+			}))
+			defer server.Close()
+
+			path := filepath.Join(t.TempDir(), "colly.db")
+			before := newRetryTestScraper(t, path)
+			if err := before.client.Collector.Visit(server.URL + completedPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := before.client.ClearCache(server.URL + completedPath); err != nil {
+				t.Fatal(err)
+			}
+			retryURL := server.URL + retryPath
+			if phase == "listing" {
+				if _, err := before.listingQueueURLs(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := before.client.Database.Exec("INSERT INTO listing_queue (url) VALUES (?)", retryURL); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := before.client.EnqueueURLWithContext(retryURL, "Palma, Spain"); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := exec.Command(os.Args[0], "-test.run=^TestRunAllResumesAfterSessionExpiry$")
+			cmd.Env = append(os.Environ(), "MICHELIN_TEST_RETRY_STORAGE="+path)
+			output, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+				t.Fatalf("first scrape: expected exit code 2, got %v\n%s", err, output)
+			}
+
+			expired.Store(false)
+			after := newRetryTestScraper(t, path)
+			for _, requestPath := range []string{completedPath, pendingPath} {
+				if err := after.client.EnqueueURLWithContext(server.URL+requestPath, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := after.RunAll(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			var got []string
+			for len(requests) > 0 {
+				got = append(got, <-requests)
+			}
+			want := []string{completedPath, retryPath, retryPath, pendingPath}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("HTTP requests = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func newRetryTestScraper(t *testing.T, path string) *Scraper {
+	t.Helper()
+	cfg := &client.Config{
+		StoragePath: path,
+		CachePath:   filepath.Join(filepath.Dir(path), "cache"),
+		ThreadCount: 1,
+	}
+	cl, err := client.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cl.Database.Close()
+		cl.Storage.Close()
+	})
+	return &Scraper{client: cl, config: cfg}
 }

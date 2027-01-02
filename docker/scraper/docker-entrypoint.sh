@@ -100,11 +100,12 @@ run_mym() {
     mym session
 
     while true; do
-        mym scrape
-        exit_code=$?
-        if [ $exit_code -eq 0 ]; then
+        if mym scrape; then
             break
-        elif [ $exit_code -eq 2 ]; then
+        else
+            exit_code=$?
+        fi
+        if [ "$exit_code" -eq 2 ]; then
             echo "session expired, refreshing session"
             mym session
         else

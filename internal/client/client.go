@@ -153,13 +153,13 @@ func (w *Colly) GetDetailCollector() *colly.Collector {
 	return dc
 }
 
-// ClearCache removes the cache file for a given colly.Request
-func (w *Colly) ClearCache(r *colly.Request) error {
+// ClearCache removes the cache file for a URL.
+func (w *Colly) ClearCache(rawURL string) error {
 	if w.Config == nil || w.Config.CachePath == "" {
 		return nil
 	}
 
-	sum := sha1.Sum([]byte(r.URL.String()))
+	sum := sha1.Sum([]byte(rawURL))
 	hash := hex.EncodeToString(sum[:])
 	filename := path.Join(w.Config.CachePath, hash[:2], hash)
 

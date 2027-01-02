@@ -29,6 +29,12 @@ const (
 	xPathDetailRoot             = "html"
 )
 
+const (
+	requestTypeDetail  = "restaurant detail"
+	requestTypeListing = "restaurant listing page"
+	retryContextKey    = "retry"
+)
+
 func defaultConfig() *client.Config {
 	return &client.Config{
 		AllowedDomains: []string{"guide.michelin.com"},
@@ -132,7 +138,8 @@ func (s *Scraper) RunAll(ctx context.Context) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := collector.Visit(listingURL); err != nil {
+			// Retry bypasses the visited check for this URL while pagination stays deduped.
+			if err := retryURL(collector, listingURL); err != nil {
 				slog.Error("failed to resume listing url", "url", listingURL, "error", err)
 			}
 		}
@@ -172,7 +179,7 @@ func (s *Scraper) RunAll(ctx context.Context) error {
 	}
 
 	slog.Info("starting detail scrape, draining queue")
-	if err := s.client.Queue.Run(detailCollector); err != nil {
+	if err := s.drainDetailQueue(ctx, detailCollector); err != nil {
 		return err
 	}
 
@@ -207,6 +214,7 @@ func (s *Scraper) setupHandlers(ctx context.Context, collector *colly.Collector)
 			return
 		}
 
+		r.Ctx.Put("request_url", r.URL.String())
 		if _, err := s.client.Database.Exec(`
 			CREATE TABLE IF NOT EXISTS listing_queue (
 				url TEXT PRIMARY KEY
@@ -224,11 +232,11 @@ func (s *Scraper) setupHandlers(ctx context.Context, collector *colly.Collector)
 
 	collector.OnResponse(func(r *colly.Response) {
 		if r.StatusCode == http.StatusAccepted {
-			s.retryAccepted(r, "restaurant listing page")
+			s.retryAccepted(r, requestTypeListing)
 			return
 		}
 
-		if _, err := s.client.Database.Exec("DELETE FROM listing_queue WHERE url = ?", r.Request.URL.String()); err != nil {
+		if _, err := s.client.Database.Exec("DELETE FROM listing_queue WHERE url = ?", r.Ctx.Get("request_url")); err != nil {
 			slog.Warn("failed to dequeue listing url", "error", err, "url", r.Request.URL)
 		}
 
@@ -272,27 +280,90 @@ func (s *Scraper) retryAccepted(r *colly.Response, requestType string) {
 		"url":          r.Request.URL,
 	}
 
-	if requestType == "restaurant detail" {
-		location := r.Ctx.Get("location")
-		ctx := colly.NewContext()
-		ctx.Put("location", location)
-		req := &colly.Request{URL: r.Request.URL, Method: "GET", Ctx: ctx}
-		data, err := req.Marshal()
-		if err != nil {
-			slog.Warn("failed to marshal accepted detail request", append(utils.FieldsToArgs(fields), "error", err)...)
-		} else if err := s.client.Storage.AddRequest(data); err != nil {
-			slog.Warn("failed to re-enqueue accepted request", append(utils.FieldsToArgs(fields), "error", err)...)
-		} else {
-			slog.Info("re-enqueued accepted request for retry", utils.FieldsToArgs(fields)...)
-		}
+	requestURL := r.Ctx.Get("request_url")
+	if err := s.client.ClearCache(requestURL); err != nil {
+		slog.Error("failed to clear accepted response from cache", append(utils.FieldsToArgs(fields), "error", err)...)
+		os.Exit(1)
 	}
-
-	if err := s.client.ClearCache(r.Request); err != nil {
-		slog.Warn("failed to clear cache", append(utils.FieldsToArgs(fields), "error", err)...)
+	if requestType == requestTypeDetail {
+		if err := s.enqueueDetailRetry(r.Request); err != nil {
+			slog.Error("failed to enqueue accepted detail request for retry", append(utils.FieldsToArgs(fields), "error", err)...)
+			os.Exit(1)
+		}
+		slog.Info("re-enqueued accepted request for retry", utils.FieldsToArgs(fields)...)
 	}
 
 	slog.Error("session expired", utils.FieldsToArgs(fields)...)
 	os.Exit(2)
+}
+
+func (s *Scraper) enqueueDetailRetry(r *colly.Request) error {
+	requestContext := colly.NewContext()
+	requestContext.Put("location", r.Ctx.Get("location"))
+	requestContext.Put(retryContextKey, "true")
+	req := &colly.Request{URL: r.URL, Method: "GET", Ctx: requestContext}
+	data, err := req.Marshal()
+	if err != nil {
+		return err
+	}
+	return s.client.Storage.AddRequest(data)
+}
+
+func (s *Scraper) drainDetailQueue(ctx context.Context, detailCollector *colly.Collector) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		size, err := s.client.Queue.Size()
+		if err != nil {
+			return err
+		}
+		if size == 0 {
+			return nil
+		}
+
+		data, err := s.client.Storage.GetRequest()
+		if err != nil {
+			return err
+		}
+
+		req, err := detailCollector.UnmarshalRequest(data)
+		if err != nil {
+			slog.Warn("failed to unmarshal queued detail request", "error", err)
+			continue
+		}
+
+		if req.Ctx.Get(retryContextKey) == "true" {
+			if err := req.Retry(); err != nil {
+				slog.Warn("failed to retry detail request", "url", req.URL, "error", err)
+			}
+			continue
+		}
+
+		if err := req.Do(); err != nil {
+			var alreadyVisited *colly.AlreadyVisitedError
+			if !errors.As(err, &alreadyVisited) {
+				slog.Debug("detail request failed", "url", req.URL, "error", err)
+			}
+		}
+	}
+}
+
+func retryURL(collector *colly.Collector, rawURL string) error {
+	parsedURL, err := url.Parse(rawURL)
+	if err != nil {
+		return err
+	}
+	data, err := (&colly.Request{URL: parsedURL, Method: "GET"}).Marshal()
+	if err != nil {
+		return err
+	}
+	req, err := collector.UnmarshalRequest(data)
+	if err != nil {
+		return err
+	}
+	return req.Retry()
 }
 
 func (s *Scraper) setupDetailHandlers(ctx context.Context, detailCollector *colly.Collector) {
@@ -305,12 +376,13 @@ func (s *Scraper) setupDetailHandlers(ctx context.Context, detailCollector *coll
 			return
 		}
 
+		r.Ctx.Put("request_url", r.URL.String())
 		slog.Info("requesting restaurant details", "attempt", attempt, "cache_hit", cacheHit, "url", r.URL)
 	})
 
 	detailCollector.OnResponse(func(r *colly.Response) {
 		if r.StatusCode == http.StatusAccepted {
-			s.retryAccepted(r, "restaurant detail")
+			s.retryAccepted(r, requestTypeDetail)
 		}
 	})
 
@@ -416,7 +488,7 @@ func (s *Scraper) createErrorHandler(ctx context.Context) func(*colly.Response, 
 				return
 			}
 
-			if err := s.client.ClearCache(r.Request); err != nil {
+			if err := s.client.ClearCache(r.Request.URL.String()); err != nil {
 				slog.Error("failed to clear cache", append(utils.FieldsToArgs(fields), "error", err, "request_headers", utils.FlattenHeaders(r.Request.Headers))...)
 			}
 
