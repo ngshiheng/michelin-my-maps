@@ -11,8 +11,8 @@ import (
 	"github.com/ngshiheng/michelin-my-maps/v4/internal/storage"
 )
 
-// Handle handles the extraction and saving of restaurant data for both scraper and backfill
-func Handle(ctx context.Context, e *colly.XMLElement, repo storage.RestaurantRepository) error {
+// Handle extracts restaurant data and reports whether it saved the restaurant and award.
+func Handle(ctx context.Context, e *colly.XMLElement, repo storage.RestaurantRepository) (bool, error) {
 	data := parsers.Parse(e)
 
 	// For backfill, try to find existing restaurant first
@@ -29,7 +29,7 @@ func Handle(ctx context.Context, e *colly.XMLElement, repo storage.RestaurantRep
 
 	if data.Price == "" {
 		slog.Warn("skipping award, price is empty", "wayback_url", e.Request.URL)
-		return nil
+		return false, nil
 	}
 
 	// Location data from listing page is preferred for better accuracy
@@ -57,10 +57,10 @@ func Handle(ctx context.Context, e *colly.XMLElement, repo storage.RestaurantRep
 	if err := repo.SaveRestaurant(ctx, restaurant); err != nil {
 		if errors.Is(err, context.Canceled) {
 			slog.Debug("save restaurant canceled", "error", err, "id", restaurant.ID, "url", data.URL)
-			return err
+			return false, err
 		}
 		slog.Error("failed to save restaurant", "error", err, "id", restaurant.ID, "url", data.URL)
-		return err
+		return false, err
 	}
 
 	award := &models.RestaurantAward{
@@ -75,13 +75,13 @@ func Handle(ctx context.Context, e *colly.XMLElement, repo storage.RestaurantRep
 	if err := repo.SaveAward(ctx, award); err != nil {
 		if errors.Is(err, context.Canceled) {
 			slog.Debug("save restaurant award canceled", "error", err, "id", restaurant.ID, "wayback_url", data.WaybackURL)
-			return err
+			return false, err
 		}
 		slog.Error("failed to save restaurant award", "error", err, "id", restaurant.ID, "wayback_url", data.WaybackURL)
-		return err
+		return false, err
 	}
 
 	slog.Debug("saved restaurant and award", "distinction", data.Distinction, "name", restaurant.Name, "year", data.Year, "has_wayback", data.WaybackURL != "")
 
-	return nil
+	return true, nil
 }

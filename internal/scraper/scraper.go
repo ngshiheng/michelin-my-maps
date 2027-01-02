@@ -9,13 +9,11 @@ import (
 	"net/url"
 	"os"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/gocolly/colly/v2"
 	"github.com/ngshiheng/michelin-my-maps/v4/internal/client"
 	"github.com/ngshiheng/michelin-my-maps/v4/internal/handlers"
-	"github.com/ngshiheng/michelin-my-maps/v4/internal/models"
 	"github.com/ngshiheng/michelin-my-maps/v4/internal/storage"
 	"github.com/ngshiheng/michelin-my-maps/v4/internal/utils"
 	"github.com/velebak/colly-sqlite3-storage/colly/sqlite3"
@@ -35,6 +33,14 @@ const (
 	retryContextKey    = "retry"
 )
 
+var michelinGuideURLs = []string{
+	"https://guide.michelin.com/en/restaurants/3-stars-michelin",
+	"https://guide.michelin.com/en/restaurants/2-stars-michelin",
+	"https://guide.michelin.com/en/restaurants/1-star-michelin",
+	"https://guide.michelin.com/en/restaurants/bib-gourmand",
+	"https://guide.michelin.com/en/restaurants/the-plate-michelin",
+}
+
 func defaultConfig() *client.Config {
 	return &client.Config{
 		AllowedDomains: []string{"guide.michelin.com"},
@@ -53,7 +59,6 @@ type Scraper struct {
 	client     *client.Colly
 	config     *client.Config
 	repository storage.RestaurantRepository
-	scraped    atomic.Int64
 }
 
 // New returns a new Scraper with default settings
@@ -121,17 +126,27 @@ func (s *Scraper) InitCookies(cookies []*http.Cookie) error {
 
 // RunAll crawls Michelin Guide restaurant information from the configured URLs.
 func (s *Scraper) RunAll(ctx context.Context) error {
+	return s.runAll(ctx, michelinGuideURLs)
+}
+
+func (s *Scraper) runAll(ctx context.Context, seedURLs []string) error {
 	collector := s.client.Collector
 	detailCollector := s.client.Collector.Clone()
+	summary := scrapeSummary{expectedBySeed: make(map[string]int, len(seedURLs))}
 
 	s.setupHandlers(ctx, collector)
-	s.setupDetailHandlers(ctx, detailCollector)
+	s.setupDetailHandlers(ctx, detailCollector, &summary)
 
 	listingURLs, err := s.listingQueueURLs()
 	if err != nil {
 		return fmt.Errorf("failed to load listing queue urls: %w", err)
 	}
 
+	detailQueueSize, err := s.client.Queue.Size()
+	if err != nil {
+		return fmt.Errorf("failed to check detail queue: %w", err)
+	}
+	resuming := len(listingURLs) > 0 || detailQueueSize > 0
 	if len(listingURLs) > 0 {
 		slog.Info("non-empty listing queue detected, resuming listing scrape", "listing_queue_size", len(listingURLs))
 		for _, listingURL := range listingURLs {
@@ -143,20 +158,13 @@ func (s *Scraper) RunAll(ctx context.Context) error {
 				slog.Error("failed to resume listing url", "url", listingURL, "error", err)
 			}
 		}
-	} else if size, err := s.client.Queue.Size(); err == nil && size == 0 {
+	} else if !resuming {
 		if err := s.client.ClearVisited(); err != nil {
 			return fmt.Errorf("failed to clear visited table: %w", err)
 		}
 
-		michelinGuideURLs := map[string]string{
-			models.ThreeStars:          "https://guide.michelin.com/en/restaurants/3-stars-michelin",
-			models.TwoStars:            "https://guide.michelin.com/en/restaurants/2-stars-michelin",
-			models.OneStar:             "https://guide.michelin.com/en/restaurants/1-star-michelin",
-			models.BibGourmand:         "https://guide.michelin.com/en/restaurants/bib-gourmand",
-			models.SelectedRestaurants: "https://guide.michelin.com/en/restaurants/the-plate-michelin",
-		}
-
-		for _, url := range michelinGuideURLs {
+		summary.trackSeedTotals(collector, seedURLs)
+		for _, url := range seedURLs {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -183,7 +191,7 @@ func (s *Scraper) RunAll(ctx context.Context) error {
 		return err
 	}
 
-	slog.Info("completed scraping", "scraped", s.scraped.Load())
+	summary.log(ctx, resuming, len(seedURLs))
 	return nil
 }
 
@@ -192,7 +200,7 @@ func (s *Scraper) Run(ctx context.Context, url string) error {
 	slog.Debug("running scrape for restaurant", "url", url)
 
 	detailCollector := s.client.GetDetailCollector()
-	s.setupDetailHandlers(ctx, detailCollector)
+	s.setupDetailHandlers(ctx, detailCollector, &scrapeSummary{})
 
 	err := detailCollector.Visit(url)
 	if err != nil {
@@ -205,7 +213,7 @@ func (s *Scraper) Run(ctx context.Context, url string) error {
 }
 
 func (s *Scraper) setupHandlers(ctx context.Context, collector *colly.Collector) {
-	collector.OnError(s.createErrorHandler(ctx))
+	collector.OnError(s.createErrorHandler(ctx, nil))
 
 	collector.OnRequest(func(r *colly.Request) {
 		_, cacheHit := s.client.IsCached(r.URL.String())
@@ -366,8 +374,8 @@ func retryURL(collector *colly.Collector, rawURL string) error {
 	return req.Retry()
 }
 
-func (s *Scraper) setupDetailHandlers(ctx context.Context, detailCollector *colly.Collector) {
-	detailCollector.OnError(s.createErrorHandler(ctx))
+func (s *Scraper) setupDetailHandlers(ctx context.Context, detailCollector *colly.Collector, summary *scrapeSummary) {
+	detailCollector.OnError(s.createErrorHandler(ctx, summary))
 
 	detailCollector.OnRequest(func(r *colly.Request) {
 		_, cacheHit := s.client.IsCached(r.URL.String())
@@ -396,16 +404,21 @@ func (s *Scraper) setupDetailHandlers(ctx context.Context, detailCollector *coll
 			return
 		}
 
-		err := handlers.Handle(ctx, e, s.repository)
+		saved, err := handlers.Handle(ctx, e, s.repository)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				slog.Debug("restaurant extraction canceled", "error", err, "url", e.Request.URL)
 				return
 			}
+			summary.failed++
 			slog.Error("failed to handle restaurant extraction", "error", err, "url", e.Request.URL)
 			return
 		}
-		s.scraped.Add(1)
+		if saved {
+			summary.scraped++
+		} else {
+			summary.skippedNoPrice++
+		}
 	})
 }
 
@@ -442,7 +455,7 @@ func (s *Scraper) listingQueueURLs() ([]string, error) {
 	return urls, nil
 }
 
-func (s *Scraper) createErrorHandler(ctx context.Context) func(*colly.Response, error) {
+func (s *Scraper) createErrorHandler(ctx context.Context, summary *scrapeSummary) func(*colly.Response, error) {
 	return func(r *colly.Response, err error) {
 		attempt := 1
 		if v := r.Ctx.GetAny("attempt"); v != nil {
@@ -474,9 +487,17 @@ func (s *Scraper) createErrorHandler(ctx context.Context) func(*colly.Response, 
 
 		switch r.StatusCode {
 		case http.StatusTooManyRequests:
+			if summary != nil {
+				summary.failed++
+			}
 			slog.Warn("request rate limited, skip retry", append(utils.FieldsToArgs(fields), "error", err)...)
 			return
 		case http.StatusNotFound:
+			if summary != nil {
+				summary.notFound++
+				slog.Warn("restaurant detail not found", utils.FieldsToArgs(fields)...)
+				return
+			}
 			slog.Debug("request not found, skip retry", append(utils.FieldsToArgs(fields), "error", err)...)
 			return
 		}
@@ -509,6 +530,9 @@ func (s *Scraper) createErrorHandler(ctx context.Context) func(*colly.Response, 
 			r.Ctx.Put("attempt", attempt+1)
 			r.Request.Retry()
 		} else {
+			if summary != nil {
+				summary.failed++
+			}
 			slog.Error("failed request, max retries reached", append(utils.FieldsToArgs(fields), "error", err, "request_headers", utils.FlattenHeaders(r.Request.Headers))...)
 		}
 	}

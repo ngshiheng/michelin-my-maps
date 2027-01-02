@@ -1,21 +1,100 @@
 package scraper
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/ngshiheng/michelin-my-maps/v4/internal/client"
+	"github.com/ngshiheng/michelin-my-maps/v4/internal/storage"
 )
+
+func TestRunAllValidatesCompletenessFromCacheWithFreshDatabases(t *testing.T) {
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/en/restaurants/the-plate-michelin":
+			io.WriteString(w, `<h1>Selected Restaurants :
+				1-3 of 3 Restaurants</h1>
+				<div class="card__menu selection-card"><a href="/en/city/restaurant/one">One</a></div>
+				<div class="card__menu selection-card"><a href="/en/city/restaurant/two">Two</a></div>
+				<div class="card__menu selection-card"><a href="/en/city/restaurant/gone">Gone</a></div>`)
+		case "/en/city/restaurant/one", "/en/city/restaurant/two":
+			io.WriteString(w, `<h1 class="data-sheet__title">Restaurant</h1>
+				<div class="data-sheet__block--text">Address</div>
+				<div class="data-sheet__block--text">$$ · French</div>
+				<div id="map" data-center-lat="48.85" data-center-lng="2.35"></div>
+				<script type="application/ld+json">
+				{"@type":"Restaurant","starRating":"One Star: High quality cooking","review":{"datePublished":"2025-07-24T07:04"}}
+				</script>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	seedURLs := []string{server.URL + "/en/restaurants/the-plate-michelin"}
+	previousLogger := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+
+	for _, run := range []string{"first", "cached"} {
+		t.Run(run, func(t *testing.T) {
+			var logs bytes.Buffer
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			s := newRetryTestScraper(t, filepath.Join(dir, run+"-colly.db"))
+			repo, err := storage.NewSQLiteRepository(filepath.Join(dir, run+"-michelin.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.repository = repo
+			if err := s.runAll(ctx, seedURLs); err != nil {
+				t.Fatal(err)
+			}
+
+			restaurants, err := repo.ListRestaurants(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(restaurants) != 2 {
+				t.Fatalf("saved %d restaurants, want 2:\n%s", len(restaurants), logs.String())
+			}
+			if got := requests.Load(); got != 4 {
+				t.Errorf("total HTTP requests = %d, want 4 across both runs", got)
+			}
+			for _, line := range strings.Split(logs.String(), "\n") {
+				if !strings.Contains(line, `msg="completed scraping"`) {
+					continue
+				}
+				for _, field := range []string{
+					"scraped=2", "not_found=1", "errors=0", "skipped_no_price=0",
+					"expected=3", "missing=0", "validation=complete",
+				} {
+					if !strings.Contains(line, " "+field) {
+						t.Errorf("summary missing %q: %s", field, line)
+					}
+				}
+				return
+			}
+			t.Fatalf("no completion summary:\n%s", logs.String())
+		})
+	}
+}
 
 func TestListingEnqueuesRestaurantDetailLink(t *testing.T) {
 	const detailPath = "/en/grand-est/reims/restaurant/assiette-champenoise"

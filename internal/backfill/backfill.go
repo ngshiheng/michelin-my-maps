@@ -221,7 +221,7 @@ func (s *Scraper) setupDetailHandlers(ctx context.Context, detailCollector *coll
 			return
 		}
 
-		err := handlers.Handle(ctx, e, s.repository)
+		_, err := handlers.Handle(ctx, e, s.repository)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				slog.Debug("restaurant extraction canceled", "error", err, "url", e.Request.URL)
